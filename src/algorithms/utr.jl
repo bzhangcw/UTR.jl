@@ -32,7 +32,25 @@ Base.@kwdef mutable struct UTRIteration{Tx,Tf,Tϕ,Tg,TH,Th}
     adaptive = :none
     verbose::Int64 = 1
     mainstrategy = :utr
-    subpstrategy = :direct
+    strategy::Symbol = :adaptive
+    subpstrategy::Symbol = :direct
+    # Algorithm 2 in Jiang et al. (arXiv:2311.11489v5).
+    tol::Float64 = 1e-6
+    maxtime::Float64 = 1e2
+    convex::Bool = false
+    eta::Float64 = 29 / 1200
+    xi::Float64 = 0.5
+    rho_initial::Float64 = 1.0
+    rho_initializer::Symbol = :constant
+    secant_step::Float64 = 1.0
+    rho_minimum::Float64 = 1e-5
+    gamma_increase::Float64 = 2.25
+    gamma_decrease::Float64 = 1.75
+    max_cholesky_iterations::Int = 100
+    subproblem_tolerance::Float64 = 1e-8
+    trust_region_tolerance::Float64 = 1e-10
+    workspace::TRS.CholeskyWorkspace = TRS.CholeskyWorkspace()
+    model_ready::Bool = false
     adaptiverule = :utr
     initializerule = :undef
     LOG_SLOTS::String = UTR_LOG_SLOTS
@@ -45,7 +63,13 @@ end
 Base.IteratorSize(::Type{<:UTRIteration}) = Base.IsInfinite()
 
 Base.@kwdef mutable struct UTRState{R,Tx}
-    status::Bool = true # status
+    status::Bool = true
+    reason::Symbol = :running
+    strategy_case::Symbol = :initial
+    penalty::R = 1.0  # Algorithm 2's rho, distinct from the reduction ratio ρ
+    curvature_certified::Bool = false
+    cholesky_factorizations::Int = 0
+    spectral_fallbacks::Int = 0
     x::Tx             # iterate
     fx::R             # new value f at x: x(k)
     fz::R             # old value f at z: x(k-1)
@@ -85,7 +109,7 @@ function Base.iterate(iter::UTRIteration)
     iter.t = Dates.now()
     z = copy(iter.x0)
     fz = iter.f(z)
-    grad_f_x = iter.g(z)
+    grad_f_x = copy(iter.g(z))
     Hv = similar(grad_f_x) # this is a buffer for Hvp
     gₙ = norm(grad_f_x, 2)
     n = z |> length
@@ -103,6 +127,15 @@ function Base.iterate(iter::UTRIteration)
         Δ=gₙ * 1e1,
         σ=iter.σ₀
     )
+    if iter.strategy != :adaptive
+        iter.model_ready = false
+        state.penalty = initial_utr_penalty(iter, state)
+        state.kₜ = 0
+        state.kᵥ = 0
+        state.Δ = state.σ = state.r = 0.0
+        return finish_utr_trial!(iter, state)
+    end
+    counting(iter, state)
     if iter.hvp === nothing
         return state, state
     end
@@ -126,17 +159,14 @@ function Base.iterate(
     iter::UTRIteration,
     state::UTRState{R,Tx};
 ) where {R,Tx}
-    # use inexact method (a Lanczos method)
-    if (iter.subpstrategy == :direct)
+    if iter.strategy != :adaptive
+        return iterate_paper_utr(iter, state)
+    elseif iter.subpstrategy in (:direct, :cholesky)
         return iterate_cholesky(iter, state)
-    elseif (iter.subpstrategy == :lanczos)
+    elseif iter.subpstrategy == :lanczos
         return iterate_evolve_lanczos(iter, state)
     else
-        throw(ErrorException("""
-        unsupported mode $(iter.subpstrategy),
-        currently: {:lanczos, :direct}
-        """
-        ))
+        throw(ArgumentError("unsupported subproblem strategy $(iter.subpstrategy)"))
     end
 end
 
@@ -147,13 +177,10 @@ function iterate_cholesky(
 
     state.z = z = state.x
     state.fz = fz = state.fx
-    state.∇fz = state.∇f
-    state.∇f = iter.g(state.x)
-    state.ϵ = norm(state.∇f)
     grad_regularizer = state.ϵ |> sqrt
     decs_regularizer = grad_regularizer^3
 
-    if iter.hvp === nothing
+    if !isnothing(iter.H)
         H = Symmetric(iter.H(state.x))
     else
         throw(
@@ -173,7 +200,8 @@ function iterate_cholesky(
             state.σ
         )
         σ = σ₀ / 5
-        r = 20 / σ₀
+        # An exact quadratic may give a zero Hessian-Lipschitz estimate.
+        r = iszero(σ₀) ? state.r : 20 / σ₀
         σ₀ = σ₀ * grad_regularizer
     elseif iter.initializerule == :classic
         # no regularization
@@ -187,8 +215,11 @@ function iterate_cholesky(
     σ = σ * grad_regularizer
     Δ = r * grad_regularizer
     Df = (η / ρ) * decs_regularizer
-    # initialize
-    n = state.∇f |> length
+    # Keep the original sparse direct solver for existing experiment scripts.
+    shared = iter.subpstrategy == :cholesky || !(parent(H) isa SparseMatrixCSC)
+    if shared && iter.mainstrategy != :newton
+        TRS.prepare_cholesky!(iter.workspace, H)
+    end
     θ = 0.0
     while true
         if iter.mainstrategy == :newton
@@ -198,9 +229,20 @@ function iterate_cholesky(
             v = F \ (-state.∇f)
             kᵢ = 1
             θ = λ₁ = 0.0
+        elseif shared
+            step = TRS.solve_cholesky_subproblem!(iter.workspace, state.∇f, σ, Δ, iter)
+            state.cholesky_factorizations = iter.workspace.numeric_factorizations
+            state.spectral_fallbacks += step.spectral_fallbacks
+            if !step.converged
+                state.status = false
+                state.reason = :subproblem_not_converged
+                counting(iter, state)
+                return state, state
+            end
+            v, θ, kᵢ = step.step, step.multiplier, step.iterations
+            λ₁ = -max(0.0, iter.workspace.nonpositive_shift - σ)
+            Δ = min(Δ, norm(v))
         else
-            # if not accepted
-            #  λ (dual) must increase
             v, θ, λ₁, kᵢ = TrustRegionCholesky(
                 H + σ * I,
                 state.∇f,
@@ -257,6 +299,10 @@ function iterate_cholesky(
         state.x = x
         state.y = y
         state.fx = fx
+        # The stopping test and trajectory refer to the accepted iterate.
+        state.∇fz = state.∇f
+        state.∇f = copy(iter.g(x))
+        state.ϵ = norm(state.∇f)
         state.ρ = ρₐ
         state.dq = dq
         state.df = df
@@ -281,9 +327,6 @@ function iterate_evolve_lanczos(
     @debug "start @" Dates.now()
     state.z = z = state.x
     state.fz = fz = state.fx
-    state.∇fz = state.∇f
-    state.∇f = iter.g(state.x)
-    state.ϵ = norm(state.∇f)
     grad_regularizer = state.ϵ |> sqrt
     decs_regularizer = grad_regularizer^3
 
@@ -432,6 +475,10 @@ function iterate_evolve_lanczos(
         state.x = x
         state.y = y
         state.fx = fx
+        # The stopping test and trajectory refer to the accepted iterate.
+        state.∇fz = state.∇f
+        state.∇f = copy(iter.g(x))
+        state.ϵ = norm(state.∇f)
         state.ρ = ρₐ
         state.dq = dq
         state.df = df
@@ -556,17 +603,28 @@ end
 default_solution(::UTRIteration, state::UTRState) = state.x
 
 
-UniversalTrustRegion(;
-    name=:UTR,
-    stop=utr_stopping_criterion,
-    display=utr_display
-) = IterativeAlgorithm(UTRIteration, UTRState; name=name, stop=stop, display=display)
+include("utr_strategies.jl")
 
+"""
+    UniversalTrustRegion(; strategy=:adaptive, subpstrategy=:direct, name, stop, display)
 
+Construct a UTR solver. Call it with `(; x0, f, g, H, tol, maxiter, ...)`.
+The solve call can override either strategy. `:simple` and `:ne` use the
+adaptive penalty loop of Algorithm 2 in arXiv:2311.11489v5. Only `:ne`
+requires a curvature certificate before declaring convergence. `:adaptive`
+retains the original ratio-based updates and supports `:lanczos`.
+Use `subpstrategy=:cholesky` to compare all three with the same direct solver.
+"""
+function UniversalTrustRegion(;
+    strategy=nothing, subpstrategy=:direct, name=nothing,
+    stop=utr_stopping_criterion, display=utr_display,
+)
+    validate_utr_strategy(something(strategy, :adaptive), subpstrategy)
+    defaults = (; strategy, subpstrategy, autoname=isnothing(name))
+    return IterativeAlgorithm(UTRIteration, UTRState;
+        name=something(name, utr_name(strategy)), stop, display, defaults)
+end
 
-####################################################################################################
-# Universal Trust Region Method
-####################################################################################################
 function (alg::IterativeAlgorithm{T,S})(;
     maxiter=10000,
     maxtime=1e2,
@@ -578,26 +636,53 @@ function (alg::IterativeAlgorithm{T,S})(;
     linesearch=:none,
     adaptive=:none,
     bool_trace=false,
+    strategy=alg.defaults.strategy,
+    subpstrategy=alg.defaults.subpstrategy,
     kwargs...
 ) where {T<:UTRIteration,S<:UTRState}
-
+    name = alg.defaults.autoname ? utr_name(strategy) : alg.name
+    strategy = something(strategy, :adaptive)
+    validate_utr_strategy(strategy, subpstrategy)
     arr = Vector{S}()
-    kwds = Dict(kwargs...)
-
-    for cf ∈ [:f :g :H :hvp]
+    kwds = Dict{Symbol,Any}(kwargs)
+    for cf in (:f, :g, :H, :hvp)
         apply_counter(cf, kwds)
     end
-    iter = T(; eigtol=eigtol, linesearch=linesearch, adaptive=adaptive, direction=direction, verbose=verbose, kwds...)
-    (verbose >= 1) && show(iter)
-    for (k, state) in enumerate(iter)
-
-        bool_trace && push!(arr, copy(state))
-        if k >= maxiter || state.t >= maxtime || alg.stop(tol, state) || state.status == false
-            (verbose >= 1) && alg.display(k, state)
-            (verbose >= 1) && summarize(k, iter, state)
-            return Result(name=alg.name, iter=iter, state=state, k=k, trajectory=arr)
+    get!(kwds, :ALIAS, string(name))
+    iter = T(; strategy, subpstrategy, tol, maxtime, eigtol, linesearch, adaptive,
+             direction, verbose, kwds...)
+    validate_utr_options(iter)
+    verbose >= 1 && show(iter)
+    for state in iter
+        k = state.k
+        if state.reason == :running
+            if alg.stop !== utr_stopping_criterion && alg.stop(tol, state)
+                state.reason = :user_stop
+            elseif strategy == :adaptive && alg.stop === utr_stopping_criterion && alg.stop(tol, state)
+                state.reason = state.ϵ <= tol ? :first_order : :small_radius
+            elseif k >= maxiter
+                state.reason = :max_iterations
+            elseif state.t >= maxtime
+                state.reason = :max_time
+            end
         end
-        (verbose >= 1) && (k == 1 || mod(k, freq) == 0) && alg.display(k, state)
+        if bool_trace
+            # A failed trial or a curvature check may finish at the same iterate.
+            if !isempty(arr) && last(arr).k == k
+                arr[end] = copy(state)
+            else
+                push!(arr, copy(state))
+            end
+        end
+        if state.reason != :running || !state.status
+            verbose >= 1 && alg.display(k, state)
+            verbose >= 1 && summarize(k, iter, state)
+            # Release the final factors and dense spectral buffers with the run.
+            iter.workspace = TRS.CholeskyWorkspace()
+            iter.model_ready = false
+            return Result(; name, iter, state, k, trajectory=arr)
+        end
+        verbose >= 1 && (k == 1 || mod(k, freq) == 0) && alg.display(k, state)
     end
 end
 
@@ -607,9 +692,10 @@ function Base.show(io::IO, t::T) where {T<:UTRIteration}
     @printf io "  algorithm alias       := %s\n" t.ALIAS
     @printf io "  algorithm description := %s\n" t.DESC
     @printf io "  inner iteration limit := %s\n" t.itermax
+    @printf io "  UTR strategy          := %s\n" t.strategy
     @printf io "  main       strategy   := %s\n" t.mainstrategy
     @printf io "  subproblem strategy   := %s\n" t.subpstrategy
-    @printf io "  adaptive (σ,Δ) rule   := %s\n" t.adaptiverule
+    t.strategy == :adaptive && @printf io "  adaptive (σ,Δ) rule   := %s\n" t.adaptiverule
     if t.hvp !== nothing
         @printf io "      second-order info := using provided Hessian-vector product\n"
     elseif t.H !== nothing
@@ -630,6 +716,7 @@ end
 function summarize(io::IO, k::Int, t::T, s::S) where {T<:UTRIteration,S<:UTRState}
     println(io, "-"^length(t.LOG_SLOTS))
     println(io, "summary:")
+    @printf io "  termination           := %s\n" s.reason
     @printf io " (main)          f       := %.2e\n" s.fx
     @printf io " (first-order)  |g|      := %.2e\n" s.ϵ
     println(io, "oracle calls:")

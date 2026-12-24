@@ -5,6 +5,8 @@ using Printf, Dates
 using KrylovKit
 
 include("./trs_simple.jl")
+include("spectral.jl")
+include("shifted_cholesky.jl")
 
 @doc raw"""
 A direct procedure to solve `TRS` utilizing Cholesky factorization

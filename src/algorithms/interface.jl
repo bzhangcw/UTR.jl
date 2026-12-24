@@ -7,6 +7,7 @@ Base.@kwdef mutable struct IterativeAlgorithm{I,S,H,D}
     stop::H
     display::D
     name::Symbol = :DRSOM
+    defaults::NamedTuple = (;)
 end
 
 Base.@kwdef mutable struct Result{I,S,Int}
@@ -21,9 +22,9 @@ function Base.show(io::IO, r::Result{I,S,Int}) where {I,S,Int}
     println(io, "Result<$(r.name)>")
 end
 
-IterativeAlgorithm(T, S; name, stop, display) =
+IterativeAlgorithm(T, S; name, stop, display, defaults=(;)) =
     IterativeAlgorithm{T,S,typeof(stop),typeof(display)}(
-        name=name, stop=stop, display=display
+        name=name, stop=stop, display=display, defaults=defaults
     )
 
 function apply_counter(cf, kwds)

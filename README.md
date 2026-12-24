@@ -8,8 +8,8 @@ and the FO-Chol and SO-Chol solvers from [Yuntian Jiang’s AdaptiveUTR.jl](http
 
 | Variant | Method | Julia interface | Paper |
 | --- | --- | --- | --- |
-| UTR-Simple | FO-Chol with gradient-based stopping | `UniversalTrustRegion(strategy=:simple)` | [[1]](#ref-1) |
-| UTR-NE | SO-Chol with negative curvature detection | `UniversalTrustRegion(strategy=:ne)` | [[1]](#ref-1) |
+| UTR-Simple | Simple Strategy (with gradient-based stopping) | `UniversalTrustRegion(strategy=:simple)` | [[1]](#ref-1) |
+| UTR-NE | Strategy 4.1 with negative curvature detection | `UniversalTrustRegion(strategy=:ne)` | [[1]](#ref-1) |
 | UTR-Adaptive | Original UTR with ratio-based updates | `UniversalTrustRegion(strategy=:adaptive)` | [[1]](#ref-1) |
 | ATR | Accelerated trust region with local detection | `ATR()` with `subpstrategy=:nesterov` at solve time | [[2]](#ref-2), Alg. 1 |
 | ATR-MS | Accelerated trust-region extragradient | `ATRMS()` | [[2]](#ref-2), Alg. 2 |

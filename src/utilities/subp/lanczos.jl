@@ -269,7 +269,7 @@ function InexactLanczosTrustRegionBisect(
             γⱼ = norm(u)
             lc.γ[j] = γⱼ
             lc.j = j
-            (j <= k - 1) && (lc.V[:, j+1] = u / γⱼ)
+            (j < k && γⱼ > 0) && (lc.V[:, j+1] = u / γⱼ)
             j += 1
             if (j < k₁) && (γⱼ > 1e-1)
                 continue
@@ -279,7 +279,7 @@ function InexactLanczosTrustRegionBisect(
 
         # now compute solution
         T = SymTridiagonal(
-            view(lc.α, 1:j-1), view(lc.γ, 1:j-1)
+            view(lc.α, 1:j-1), view(lc.γ, 1:j-2)
         ) + σ * I
         V = view(lc.V, :, 1:j-1)
 
